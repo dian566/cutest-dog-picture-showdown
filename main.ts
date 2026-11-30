@@ -100,6 +100,9 @@ async function main(): Promise<void> {
     fail(`${picture.length} bytes exceeds the ${MAX_BYTES} byte cap`);
   }
   const { width, height, kind } = identify(picture);
+  if (width === 0 || height === 0) {
+    fail('the picture reports a zero side, which no real image has');
+  }
   if (width > MAX_SIDE || height > MAX_SIDE) {
     fail(`${width}x${height} exceeds the ${MAX_SIDE}x${MAX_SIDE} cap`);
   }
