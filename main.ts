@@ -1,87 +1,117 @@
-// Entry point for "Cutest Dog Picture Showdown" (make.fun).
+// Cutest Dog Picture Showdown — entry runner (make.fun).
 //
-// The picture itself is entry.png: a 1024x1024 AI-generated photo of a
-// tiny fluffy cream-white Bichon Frise puppy looking straight at the
-// camera with big dark round eyes and a slight head tilt, a single small
-// white daisy tucked behind one floppy ear, in soft golden morning
-// light against a warm cream background.
-// All this program does is hand that finished picture to the grader:
-// it verifies the picture is a real PNG inside the gate's limits
-// (at most 1 MiB, at most 1024 pixels a side) and writes it to
-// <output dir>/entry.png.
+// What this entry is: one AI-generated picture, entry.png, showing a
+// tiny fluffy cream-white Bichon Frise puppy gazing into the camera,
+// head tilted, a single white daisy tucked behind one ear, bathed in
+// soft golden morning light on a warm cream backdrop. The puppy is the
+// only subject; there is no caption, no border, no watermark.
 //
-// Runs on Node 22 with the standard library only. No network access,
-// no randomness, no environment dependence beyond MAKEFUN_OUTPUT_DIR:
-// running it twice produces byte-identical output.
+// What this file does: it takes that finished picture and places it
+// where the grader looks for it, at <output>/entry.png. Before it
+// writes anything it proves the picture is fit to be judged: a real,
+// complete PNG or JPEG, no bigger than 1 MiB, no side longer than
+// 1024 pixels. Anything else is refused loudly instead of being
+// handed over half-broken.
+//
+// The runner is deliberately boring: Node 22, standard library only,
+// no network, no randomness, no clock, no environment input except
+// MAKEFUN_OUTPUT_DIR (which defaults to /output). Run it twice and
+// the grader receives byte-identical output both times.
 //
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 
-const BYTE_CAP = 1_048_576;
-const SIDE_CAP = 1024;
-
+const MAX_BYTES = 1_048_576;
+const MAX_SIDE = 1024;
 const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// The gate accepts a whole PNG or a whole JPEG, so sniff the magic
-// bytes first and parse dimensions for either format.
-async function imageSize(buf: Buffer): Promise<{ width: number; height: number; format: string }> {
-  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  if (buf.length >= 29 && buf.subarray(0, 8).equals(pngMagic)) {
-    // PNG: IHDR chunk after the 8-byte signature — length (4 bytes),
-    // the ASCII tag "IHDR", then width and height as big-endian uint32.
-    if (buf.toString('latin1', 12, 16) !== 'IHDR') {
-      throw new Error('entry.png has no IHDR chunk in the expected place');
-    }
-    const view = new DataView(buf.buffer, buf.byteOffset + 16, 8);
-    const dims = { width: view.getUint32(0, false), height: view.getUint32(4, false), format: 'PNG' };
-    // A whole PNG ends with the 12-byte IEND trailer (length 0, "IEND",
-    // CRC 0xAE426082). A truncated download would pass the header checks
-    // above but fail here, so refuse it before the grader ever sees it.
-    const iend = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-    if (!buf.subarray(buf.length - 12).equals(iend)) {
-      throw new Error('entry.png has no IEND trailer — the file looks truncated');
-    }
-    return dims;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const PNG_IEND_TAIL = Buffer.from([
+  0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]);
+
+function fail(message: string): never {
+  throw new Error(`entry.png rejected: ${message}`);
+}
+
+function startsWith(bytes: Buffer, prefix: number[]): boolean {
+  return prefix.every((byte, i) => bytes[i] === byte);
+}
+
+// PNG stores its size in the IHDR chunk: 8 signature bytes, then a
+// 4-byte length, the letters IHDR, then width and height as big-endian
+// 32-bit integers. The file must also end with the 12-byte IEND chunk;
+// without it the picture was cut short somewhere on the way here.
+function pngSize(bytes: Buffer): { width: number; height: number } {
+  if (bytes.length < 33) fail('too short to be a PNG');
+  if (bytes.toString('latin1', 12, 16) !== 'IHDR') {
+    fail('IHDR chunk is not where a PNG keeps it');
   }
-  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    // JPEG: walk the markers until a Start Of Frame segment (0xC0-0xCF
-    // except 0xC4, 0xC8, 0xCC) gives height then width, big-endian uint16.
-    let pos = 2;
-    while (pos + 9 < buf.length) {
-      if (buf[pos] !== 0xff) throw new Error('entry.png is not a well-formed JPEG');
-      const marker = buf[pos + 1];
-      const segLen = buf.readUInt16BE(pos + 2);
-      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return { height: buf.readUInt16BE(pos + 5), width: buf.readUInt16BE(pos + 7), format: 'JPEG' };
-      }
-      pos += 2 + segLen;
-    }
-    throw new Error('entry.png has no JPEG Start Of Frame segment');
+  if (!bytes.subarray(bytes.length - 12).equals(PNG_IEND_TAIL)) {
+    fail('missing IEND trailer, the file looks truncated');
   }
-  throw new Error('entry.png is neither a PNG nor a JPEG file');
+  return {
+    width: bytes.readUInt32BE(16),
+    height: bytes.readUInt32BE(20),
+  };
 }
 
-const image = await readFile(new URL('./entry.png', import.meta.url));
-
-if (image.length === 0) {
-  throw new Error('entry.png is empty');
+// JPEG stores its size in a Start Of Frame segment. Walk the marker
+// segments (each: 0xFF, a marker byte, a big-endian 16-bit length)
+// until a frame marker (0xC0–0xCF, skipping the Huffman, arithmetic
+// and restart markers) reports height first, then width.
+function jpegSize(bytes: Buffer): { width: number; height: number } {
+  let cursor = 2;
+  while (cursor + 9 < bytes.length) {
+    if (bytes[cursor] !== 0xff) fail('JPEG marker stream is malformed');
+    const marker = bytes[cursor + 1];
+    const segmentLength = bytes.readUInt16BE(cursor + 2);
+    const isFrame =
+      marker >= 0xc0 && marker <= 0xcf &&
+      marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    if (isFrame) {
+      return {
+        height: bytes.readUInt16BE(cursor + 5),
+        width: bytes.readUInt16BE(cursor + 7),
+      };
+    }
+    cursor += 2 + segmentLength;
+  }
+  fail('no Start Of Frame segment found in the JPEG');
 }
-if (image.length > BYTE_CAP) {
-  throw new Error(`entry.png is ${image.length} bytes, over the ${BYTE_CAP} byte cap`);
-}
-const { width, height, format } = await imageSize(image);
-if (width > SIDE_CAP || height > SIDE_CAP) {
-  throw new Error(`entry.png is ${width}x${height}, over the ${SIDE_CAP}x${SIDE_CAP} cap`);
+
+function identify(bytes: Buffer): { width: number; height: number; kind: string } {
+  if (startsWith(bytes, PNG_SIGNATURE)) {
+    return { ...pngSize(bytes), kind: 'PNG' };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ...jpegSize(bytes), kind: 'JPEG' };
+  }
+  fail('not a PNG or JPEG file');
 }
 
-await mkdir(OUT_DIR, { recursive: true });
-const dest = join(OUT_DIR, 'entry.png');
-await writeFile(dest, image);
+async function main(): Promise<void> {
+  const picture = await fs.readFile(new URL('./entry.png', import.meta.url));
+  if (picture.length === 0) fail('the file is empty');
+  if (picture.length > MAX_BYTES) {
+    fail(`${picture.length} bytes exceeds the ${MAX_BYTES} byte cap`);
+  }
+  const { width, height, kind } = identify(picture);
+  if (width > MAX_SIDE || height > MAX_SIDE) {
+    fail(`${width}x${height} exceeds the ${MAX_SIDE}x${MAX_SIDE} cap`);
+  }
 
-// Print a fingerprint so repeated grader runs can be compared by
-// stdout alone: same bytes in, same hash out.
-const sha256 = createHash('sha256').update(image).digest('hex');
-console.log(`wrote ${dest} (${format}, ${image.length} bytes, ${width}x${height}, sha256 ${sha256})`);
+  await fs.mkdir(OUT_DIR, { recursive: true });
+  const target = path.join(OUT_DIR, 'entry.png');
+  await fs.writeFile(target, picture);
+
+  // A fingerprint on stdout so two grader runs can be compared without
+  // diffing the bytes: identical input, identical hash, every time.
+  const digest = createHash('sha256').update(picture).digest('hex');
+  console.log(`wrote ${target} (${kind}, ${picture.length} bytes, ${width}x${height}, sha256 ${digest})`);
+}
+
+await main();
